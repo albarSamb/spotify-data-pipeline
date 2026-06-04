@@ -44,9 +44,11 @@ KAFKA_TOPIC       = "listening_events"
 CHECKPOINT_PATH   = os.getenv("SPARK_CHECKPOINT_PATH", "/tmp/spark-checkpoints/streaming_trends")
 POSTGRES_URL      = os.getenv("SPOTIFY_POSTGRES_URL",  "jdbc:postgresql://postgres:5432/spotify")
 POSTGRES_PROPS    = {
-    "user":     "spotify",
-    "password": "spotify",
-    "driver":   "org.postgresql.Driver",
+    "user":           "spotify",
+    "password":       "spotify",
+    "driver":         "org.postgresql.Driver",
+    # Envoie les strings sans type explicite → PostgreSQL caste vers UUID automatiquement
+    "stringtype":     "unspecified",
 }
 REDIS_HOST        = os.getenv("REDIS_HOST", "redis")
 REDIS_PORT        = int(os.getenv("REDIS_PORT", "6379"))
@@ -221,9 +223,9 @@ def compute_top_tracks_tumbling(events_df):
 
     def write_top_tracks_to_postgres(batch_df, batch_id):
         """
-        Écrit un micro-batch de top tracks dans PostgreSQL.
-        Trie par stream_count DESC et garde le top 10 par fenêtre.
-        Upsert via JDBC + requête SQL ON CONFLICT.
+        Écrit un micro-batch de top tracks dans PostgreSQL via JDBC.
+        Trie par stream_count DESC, garde le top 10 par fenêtre.
+        stringtype=unspecified dans POSTGRES_PROPS permet le cast UUID automatique.
 
         Args:
             batch_df: DataFrame du micro-batch courant.
@@ -232,7 +234,8 @@ def compute_top_tracks_tumbling(events_df):
         if batch_df.isEmpty():
             return
 
-        # Aplatir window struct → window_start, window_end
+        from pyspark.sql.window import Window
+
         flat_df = batch_df.select(
             F.col("window.start").alias("window_start"),
             F.col("window.end").alias("window_end"),
@@ -241,8 +244,6 @@ def compute_top_tracks_tumbling(events_df):
             F.col("unique_listeners"),
         )
 
-        # Garder uniquement le top 10 par fenêtre
-        from pyspark.sql.window import Window
         window_spec = Window.partitionBy("window_start").orderBy(
             F.col("stream_count").desc()
         )
@@ -253,7 +254,6 @@ def compute_top_tracks_tumbling(events_df):
             .drop("rank")
         )
 
-        # Écriture JDBC — mode append puis upsert via SQL direct
         top10_df.write.jdbc(
             url=POSTGRES_URL,
             table="realtime_top_tracks",
