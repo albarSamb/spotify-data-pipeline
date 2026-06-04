@@ -408,8 +408,8 @@ def route_late_events(events_df):
     def publish_late_events_to_kafka(batch_df, batch_id):
         """
         Publie les late events dans le topic Kafka `late_listening_events`.
-        Chaque event est sérialisé en JSON et envoyé avec event_id comme clé
-        pour garantir un partitionnement déterministe.
+        Utilise confluent_kafka (pure Python) pour éviter les blocages du
+        batch DataFrame writer Spark avec le dual-listener config.
 
         Args:
             batch_df: DataFrame du micro-batch de late events.
@@ -418,25 +418,50 @@ def route_late_events(events_df):
         if batch_df.isEmpty():
             return
 
-        count = batch_df.count()
+        import json as _json
+        from kafka import KafkaProducer
 
-        # Sérialiser chaque event en JSON pour Kafka
-        kafka_df = batch_df.select(
-            F.col("event_id").alias("key"),
-            F.to_json(F.struct(
-                "event_id", "user_id", "track_id", "timestamp",
-                "duration_ms", "device_type", "geo_country",
-                "completed", "event_source",
-            )).alias("value"),
+        rows = batch_df.select(
+            "event_id", "user_id", "track_id", "timestamp",
+            "duration_ms", "device_type", "geo_country",
+            "completed", "event_source",
+        ).collect()
+
+        if not rows:
+            return
+
+        # kafka-python (pure Python) — fonctionne sur Linux sans compilation
+        producer = KafkaProducer(
+            bootstrap_servers=KAFKA_BOOTSTRAP.split(","),
+            value_serializer=lambda v: _json.dumps(v).encode("utf-8"),
+            key_serializer=lambda k: k.encode("utf-8") if k else None,
+            request_timeout_ms=5000,
+            api_version=(3, 4, 1),
         )
 
-        kafka_df.write \
-            .format("kafka") \
-            .option("kafka.bootstrap.servers", KAFKA_BOOTSTRAP) \
-            .option("topic", "late_listening_events") \
-            .save()
+        sent = 0
+        for row in rows:
+            producer.send(
+                topic="late_listening_events",
+                key=row["event_id"],
+                value={
+                    "event_id":    row["event_id"],
+                    "user_id":     row["user_id"],
+                    "track_id":    row["track_id"],
+                    "timestamp":   row["timestamp"],
+                    "duration_ms": row["duration_ms"],
+                    "device_type": row["device_type"],
+                    "geo_country": row["geo_country"],
+                    "completed":   row["completed"],
+                    "event_source": row["event_source"],
+                    "late":        True,
+                },
+            )
+            sent += 1
 
-        print(f"[Batch {batch_id}] {count} late events routés → late_listening_events")
+        producer.flush()
+        producer.close()
+        print(f"[Batch {batch_id}] {sent} late events routés → late_listening_events")
 
     late_query = (
         late_df.writeStream
