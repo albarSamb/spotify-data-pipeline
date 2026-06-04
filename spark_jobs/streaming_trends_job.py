@@ -362,6 +362,89 @@ def compute_genre_listeners_sliding(events_df, spark: SparkSession):
 
 
 # ─────────────────────────────────────────────────────────────
+# ISSUE #15 — LATE EVENTS : DÉTECTION ET ROUTAGE KAFKA
+# ─────────────────────────────────────────────────────────────
+
+# Seuil watermark en secondes — doit correspondre au withWatermark des agrégations
+WATERMARK_SECONDS = int(os.getenv("WATERMARK_SECONDS", "600"))  # 10 minutes
+
+
+def route_late_events(events_df):
+    """
+    Détecte les late events et les route vers le topic Kafka `late_listening_events`.
+
+    Un event est considéré "late" si son event_time est antérieur de plus de
+    WATERMARK_SECONDS secondes par rapport à l'heure courante de traitement.
+    Ces events seraient ignorés par les agrégations avec watermark — on les
+    capture ici AVANT le watermark pour les retraiter via late_events_reprocessing (issue #20).
+
+    Logique :
+        late = event_time < current_timestamp() - WATERMARK_SECONDS
+        → sérialisation JSON → publication dans late_listening_events (Kafka)
+        → on_time events poursuivent le traitement normal
+
+    Args:
+        events_df: DataFrame streaming des événements d'écoute (avant watermark).
+
+    Returns:
+        Tuple (on_time_df, late_query) :
+            - on_time_df   : DataFrame streaming filtré sur les events à temps
+            - late_query   : StreamingQuery qui publie les late events dans Kafka
+    """
+    watermark_threshold = F.expr(
+        f"current_timestamp() - interval {WATERMARK_SECONDS} seconds"
+    )
+
+    # Partition : late vs on-time
+    late_df   = events_df.where(F.col("event_time") < watermark_threshold)
+    on_time_df = events_df.where(F.col("event_time") >= watermark_threshold)
+
+    def publish_late_events_to_kafka(batch_df, batch_id):
+        """
+        Publie les late events dans le topic Kafka `late_listening_events`.
+        Chaque event est sérialisé en JSON et envoyé avec event_id comme clé
+        pour garantir un partitionnement déterministe.
+
+        Args:
+            batch_df: DataFrame du micro-batch de late events.
+            batch_id: Identifiant du batch Spark.
+        """
+        if batch_df.isEmpty():
+            return
+
+        count = batch_df.count()
+
+        # Sérialiser chaque event en JSON pour Kafka
+        kafka_df = batch_df.select(
+            F.col("event_id").alias("key"),
+            F.to_json(F.struct(
+                "event_id", "user_id", "track_id", "timestamp",
+                "duration_ms", "device_type", "geo_country",
+                "completed", "event_source",
+            )).alias("value"),
+        )
+
+        kafka_df.write \
+            .format("kafka") \
+            .option("kafka.bootstrap.servers", KAFKA_BOOTSTRAP) \
+            .option("topic", "late_listening_events") \
+            .save()
+
+        print(f"[Batch {batch_id}] {count} late events routés → late_listening_events")
+
+    late_query = (
+        late_df.writeStream
+        .foreachBatch(publish_late_events_to_kafka)
+        .outputMode("append")
+        .option("checkpointLocation", f"{CHECKPOINT_PATH}/late_events_router")
+        .trigger(processingTime=TRIGGER_INTERVAL)
+        .start()
+    )
+
+    return on_time_df, late_query
+
+
+# ─────────────────────────────────────────────────────────────
 # POINT D'ENTRÉE
 # ─────────────────────────────────────────────────────────────
 
@@ -371,30 +454,36 @@ def main():
     spark.sparkContext.setLogLevel("WARN")
 
     print("=" * 60)
-    print("Démarrage streaming_trends_job (Issue #14)")
+    print("Démarrage streaming_trends_job (Issues #14 + #15)")
     print(f"Kafka      : {KAFKA_BOOTSTRAP} → topic : {KAFKA_TOPIC}")
     print(f"PostgreSQL : {POSTGRES_URL}")
     print(f"Redis      : {REDIS_HOST}:{REDIS_PORT}/db{REDIS_DB}")
     print(f"Checkpoint : {CHECKPOINT_PATH}")
     print(f"Trigger    : {TRIGGER_MODE} / {TRIGGER_INTERVAL}")
+    print(f"Watermark  : {WATERMARK_SECONDS}s")
     print("=" * 60)
 
     events_df = read_kafka_stream(spark)
 
-    # Issue #13 — console sink (debug)
-    query_raw = stream_raw_events_console(events_df)
+    # Issue #15 — router les late events avant tout traitement
+    on_time_df, query_late = route_late_events(events_df)
 
-    # Issue #14 — top tracks → PostgreSQL
-    query_top = compute_top_tracks_tumbling(events_df)
+    # Issue #13 — console sink (debug sur events à temps uniquement)
+    query_raw = stream_raw_events_console(on_time_df)
 
-    # Issue #14 — genre listeners → Redis
-    query_genre = compute_genre_listeners_sliding(events_df, spark)
+    # Issue #14 — top tracks → PostgreSQL (events à temps uniquement)
+    query_top = compute_top_tracks_tumbling(on_time_df)
 
-    print("3 queries streaming actives :")
-    print("  - raw_events    → console")
-    print("  - top_tracks    → PostgreSQL realtime_top_tracks")
+    # Issue #14 — genre listeners → Redis (events à temps uniquement)
+    query_genre = compute_genre_listeners_sliding(on_time_df, spark)
+
+    print("4 queries streaming actives :")
+    print("  - late_events     → Kafka late_listening_events")
+    print("  - raw_events      → console")
+    print("  - top_tracks      → PostgreSQL realtime_top_tracks")
     print("  - genre_listeners → Redis genre_listeners:live")
-    print("Spark UI : http://localhost:8888")
+    print("Spark UI  : http://localhost:8888")
+    print("Kafka UI  : http://localhost:8090")
 
     spark.streams.awaitAnyTermination()
 
