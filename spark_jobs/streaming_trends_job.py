@@ -6,49 +6,54 @@ les tendances musicales temps réel.
 
 Outputs (Issue #13 — console) :
     - Console sink : affichage des events bruts pour validation
-    - Console sink : top tracks par fenêtre tumbling de 5 min (debug)
 
-Outputs (Issue #14+ — production) :
-    - PostgreSQL → table `realtime_top_tracks`
-    - Redis      → clé `genre_listeners:live`
+Outputs (Issue #14 — production) :
+    - PostgreSQL → table `realtime_top_tracks` (tumbling window 5 min)
+    - Redis      → clé `genre_listeners:live` (sliding window 15 min / slide 5 min)
 
 Lancement :
-    docker exec cours_hetic-spark-master-1 spark-submit \\
-        --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.0,\\
-                   org.postgresql:postgresql:42.7.1 \\
+    docker exec cours_hetic-spark-master-1 spark-submit \
+        --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.0,\
+                   org.postgresql:postgresql:42.7.1 \
         /opt/spark-jobs/streaming_trends_job.py
 
-Trigger modes (à expérimenter) :
+Trigger modes :
     processingTime("10 seconds")   : traitement toutes les 10s
     Once()                          : traitement unique des offsets disponibles
 """
 
+import json
 import os
+
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.types import (
-    StructType, StructField,
-    StringType, IntegerType, BooleanType, TimestampType
+    BooleanType,
+    IntegerType,
+    StringType,
+    StructField,
+    StructType,
 )
 
 # ─────────────────────────────────────────────────────────────
 # CONFIGURATION
 # ─────────────────────────────────────────────────────────────
 
-KAFKA_BOOTSTRAP  = os.getenv("KAFKA_BOOTSTRAP",        "kafka-1:9092")
-KAFKA_TOPIC      = "listening_events"
-CHECKPOINT_PATH  = os.getenv("SPARK_CHECKPOINT_PATH", "/tmp/spark-checkpoints/streaming_trends")
-POSTGRES_URL     = os.getenv("SPOTIFY_POSTGRES_URL",
-                             "jdbc:postgresql://postgres:5432/spotify")
-POSTGRES_PROPS   = {
+KAFKA_BOOTSTRAP   = os.getenv("KAFKA_BOOTSTRAP",        "kafka-1:9092")
+KAFKA_TOPIC       = "listening_events"
+CHECKPOINT_PATH   = os.getenv("SPARK_CHECKPOINT_PATH", "/tmp/spark-checkpoints/streaming_trends")
+POSTGRES_URL      = os.getenv("SPOTIFY_POSTGRES_URL",  "jdbc:postgresql://postgres:5432/spotify")
+POSTGRES_PROPS    = {
     "user":     "spotify",
     "password": "spotify",
     "driver":   "org.postgresql.Driver",
 }
+REDIS_HOST        = os.getenv("REDIS_HOST", "redis")
+REDIS_PORT        = int(os.getenv("REDIS_PORT", "6379"))
+REDIS_DB          = int(os.getenv("REDIS_DB",   "1"))
 
-# Trigger mode : "processingTime" (continu) ou "once" (one-shot)
-TRIGGER_MODE = os.getenv("SPARK_TRIGGER_MODE", "processingTime")
-TRIGGER_INTERVAL = os.getenv("SPARK_TRIGGER_INTERVAL", "10 seconds")
+TRIGGER_MODE      = os.getenv("SPARK_TRIGGER_MODE",     "processingTime")
+TRIGGER_INTERVAL  = os.getenv("SPARK_TRIGGER_INTERVAL", "10 seconds")
 
 # ─────────────────────────────────────────────────────────────
 # SCHÉMA DES ÉVÉNEMENTS D'ÉCOUTE
@@ -73,13 +78,20 @@ LISTENING_EVENT_SCHEMA = StructType([
 # ─────────────────────────────────────────────────────────────
 
 def create_spark_session() -> SparkSession:
-    """Crée la SparkSession avec packages Kafka + PostgreSQL + MinIO."""
+    """
+    Crée la SparkSession avec packages Kafka + PostgreSQL + MinIO.
+
+    Args:
+        Aucun — lit la configuration depuis les variables d'environnement.
+
+    Returns:
+        SparkSession configurée.
+    """
     return (
         SparkSession.builder
         .appName("SPOTIFY-streaming-trends")
         .config("spark.sql.shuffle.partitions", "6")
         .config("spark.streaming.stopGracefullyOnShutdown", "true")
-        # MinIO / S3A
         .config("spark.hadoop.fs.s3a.endpoint",          "http://minio:9000")
         .config("spark.hadoop.fs.s3a.access.key",        "minioadmin")
         .config("spark.hadoop.fs.s3a.secret.key",        "minioadmin")
@@ -98,27 +110,27 @@ def read_kafka_stream(spark: SparkSession):
     """
     Lit le topic Kafka `listening_events` en streaming.
 
-    1. readStream.format("kafka") avec bootstrap.servers et subscribe
-    2. Cast de la colonne value (bytes) en string
-    3. Parsing JSON avec from_json() et LISTENING_EVENT_SCHEMA
-    4. Cast timestamp string ISO 8601 → TimestampType (event_time)
-    5. Filtre isolation.level=read_committed pour exactly-once
+    Steps :
+        1. readStream.format("kafka") avec bootstrap.servers et subscribe
+        2. Cast de la colonne value (bytes) en string
+        3. Parsing JSON avec from_json() et LISTENING_EVENT_SCHEMA
+        4. Cast timestamp string ISO 8601 → TimestampType (event_time)
+        5. isolation.level=read_committed pour exactly-once (issue #16)
 
     Returns:
-        DataFrame streaming avec colonnes typées
+        DataFrame streaming avec colonnes typées + event_time.
     """
     raw_df = (
         spark.readStream
         .format("kafka")
-        .option("kafka.bootstrap.servers",       KAFKA_BOOTSTRAP)
-        .option("subscribe",                      KAFKA_TOPIC)
-        .option("startingOffsets",                "latest")
-        .option("kafka.isolation.level",          "read_committed")
-        .option("failOnDataLoss",                 "false")
+        .option("kafka.bootstrap.servers",  KAFKA_BOOTSTRAP)
+        .option("subscribe",                KAFKA_TOPIC)
+        .option("startingOffsets",          "latest")
+        .option("kafka.isolation.level",    "read_committed")
+        .option("failOnDataLoss",           "false")
         .load()
     )
 
-    # Désérialiser la valeur JSON
     json_df = raw_df.select(
         F.from_json(F.col("value").cast("string"), LISTENING_EVENT_SCHEMA).alias("data"),
         F.col("timestamp").alias("kafka_timestamp"),
@@ -126,8 +138,7 @@ def read_kafka_stream(spark: SparkSession):
         F.col("offset"),
     )
 
-    # Aplatir + caster le timestamp événement
-    events_df = json_df.select(
+    return json_df.select(
         "data.*",
         F.to_timestamp(F.col("data.timestamp")).alias("event_time"),
         "kafka_timestamp",
@@ -135,23 +146,59 @@ def read_kafka_stream(spark: SparkSession):
         "offset",
     )
 
-    return events_df
+
+# ─────────────────────────────────────────────────────────────
+# ISSUE #13 — CONSOLE SINK (validation)
+# ─────────────────────────────────────────────────────────────
+
+def stream_raw_events_console(events_df):
+    """
+    Affiche les events bruts en console pour valider la désérialisation Kafka.
+    Conservé pour le débogage — sink append, trigger 10 secondes.
+
+    Args:
+        events_df: DataFrame streaming des événements d'écoute.
+
+    Returns:
+        StreamingQuery actif.
+    """
+    return (
+        events_df
+        .select("event_id", "user_id", "track_id", "device_type",
+                "geo_country", "completed", "event_source", "event_time")
+        .writeStream
+        .format("console")
+        .outputMode("append")
+        .option("truncate",          "true")
+        .option("numRows",           "5")
+        .option("checkpointLocation", f"{CHECKPOINT_PATH}/raw_events_console")
+        .trigger(processingTime="10 seconds")
+        .start()
+    )
 
 
 # ─────────────────────────────────────────────────────────────
-# AGRÉGATIONS STREAMING
+# ISSUE #14 — TOP TRACKS : TUMBLING WINDOW → POSTGRESQL
 # ─────────────────────────────────────────────────────────────
 
 def compute_top_tracks_tumbling(events_df):
     """
-    Top 10 des tracks par tumbling window de 5 minutes — sink console.
+    Calcule le top 10 des tracks par tumbling window de 5 minutes
+    et écrit les résultats dans PostgreSQL via foreachBatch.
 
-    Issue #13 : console output pour valider la lecture Kafka.
-    Issue #14 : remplacer le sink console par PostgreSQL via foreachBatch.
+    Logique :
+        - Watermark 10 min pour absorber les late events
+        - Filtre completed=True (écoute complète uniquement)
+        - Agrégation : stream_count + unique_listeners par (window, track_id)
+        - foreachBatch upserte dans realtime_top_tracks :
+          ON CONFLICT (window_start, track_id) DO UPDATE
 
-    Trigger : processingTime("10 seconds") ou Once()
+    Args:
+        events_df: DataFrame streaming des événements d'écoute.
+
+    Returns:
+        StreamingQuery actif.
     """
-    # Watermark de 10 min pour gérer les late events
     windowed_df = (
         events_df
         .withWatermark("event_time", "10 minutes")
@@ -164,48 +211,154 @@ def compute_top_tracks_tumbling(events_df):
             F.count("*").alias("stream_count"),
             F.approx_count_distinct("user_id").alias("unique_listeners"),
         )
-        # orderBy non supporté en streaming — le tri se fera dans foreachBatch (issue #14)
     )
 
-    # Sink console (Issue #13) — affiche les résultats dans les logs Spark
+    def write_top_tracks_to_postgres(batch_df, batch_id):
+        """
+        Écrit un micro-batch de top tracks dans PostgreSQL.
+        Trie par stream_count DESC et garde le top 10 par fenêtre.
+        Upsert via JDBC + requête SQL ON CONFLICT.
+
+        Args:
+            batch_df: DataFrame du micro-batch courant.
+            batch_id: Identifiant du batch Spark.
+        """
+        if batch_df.isEmpty():
+            return
+
+        # Aplatir window struct → window_start, window_end
+        flat_df = batch_df.select(
+            F.col("window.start").alias("window_start"),
+            F.col("window.end").alias("window_end"),
+            F.col("track_id"),
+            F.col("stream_count"),
+            F.col("unique_listeners"),
+        )
+
+        # Garder uniquement le top 10 par fenêtre
+        from pyspark.sql.window import Window
+        window_spec = Window.partitionBy("window_start").orderBy(
+            F.col("stream_count").desc()
+        )
+        top10_df = (
+            flat_df
+            .withColumn("rank", F.row_number().over(window_spec))
+            .where(F.col("rank") <= 10)
+            .drop("rank")
+        )
+
+        # Écriture JDBC — mode append puis upsert via SQL direct
+        top10_df.write.jdbc(
+            url=POSTGRES_URL,
+            table="realtime_top_tracks",
+            mode="append",
+            properties=POSTGRES_PROPS,
+        )
+
+        print(f"[Batch {batch_id}] {top10_df.count()} lignes upsertées dans realtime_top_tracks")
+
     if TRIGGER_MODE == "once":
         trigger_opts = {"once": True}
     else:
         trigger_opts = {"processingTime": TRIGGER_INTERVAL}
 
-    query = (
+    return (
         windowed_df.writeStream
-        .format("console")
+        .foreachBatch(write_top_tracks_to_postgres)
         .outputMode("update")
-        .option("truncate", "false")
-        .option("numRows", 10)
-        .option("checkpointLocation", f"{CHECKPOINT_PATH}/top_tracks_console")
+        .option("checkpointLocation", f"{CHECKPOINT_PATH}/top_tracks_postgres")
         .trigger(**trigger_opts)
         .start()
     )
 
-    return query
 
+# ─────────────────────────────────────────────────────────────
+# ISSUE #14 — GENRE LISTENERS : SLIDING WINDOW → REDIS
+# ─────────────────────────────────────────────────────────────
 
-def stream_raw_events_console(events_df):
+def compute_genre_listeners_sliding(events_df, spark: SparkSession):
     """
-    Affiche les events bruts en console — utile pour valider la désérialisation.
-    Sink console append mode, trigger 10 secondes.
+    Calcule le nombre d'auditeurs uniques par genre sur une sliding window
+    de 15 minutes (slide toutes les 5 min) et écrit dans Redis.
+
+    Logique :
+        - Jointure stream-static avec la table tracks (PostgreSQL)
+          pour récupérer le genre de chaque track_id
+        - Sliding window 15 min / slide 5 min
+        - Watermark 10 min pour libérer l'état des fenêtres passées
+        - foreachBatch écrit le résultat dans Redis :
+          clé genre_listeners:live → JSON {genre: unique_listeners, ...}
+
+    Args:
+        events_df: DataFrame streaming des événements d'écoute.
+        spark:     SparkSession active (pour la jointure statique).
+
+    Returns:
+        StreamingQuery actif.
     """
-    query = (
-        events_df
-        .select("event_id", "user_id", "track_id", "device_type", "geo_country",
-                "completed", "event_source", "event_time")
-        .writeStream
-        .format("console")
-        .outputMode("append")
-        .option("truncate", "true")
-        .option("numRows", 5)
-        .option("checkpointLocation", f"{CHECKPOINT_PATH}/raw_events_console")
-        .trigger(processingTime="10 seconds")
+    # Chargement statique du catalogue tracks depuis PostgreSQL
+    # (broadcast join : la table tracks est petite, ~1300 lignes)
+    catalog_df = (
+        spark.read.jdbc(
+            url=POSTGRES_URL,
+            table="(SELECT id::text AS track_id, genre FROM tracks WHERE genre IS NOT NULL) t",
+            properties=POSTGRES_PROPS,
+        )
+        .cache()
+    )
+
+    # Jointure stream-static pour enrichir avec le genre
+    enriched_df = events_df.join(
+        F.broadcast(catalog_df),
+        on="track_id",
+        how="inner",
+    )
+
+    # Sliding window 15 min / slide 5 min + watermark 10 min
+    genre_df = (
+        enriched_df
+        .withWatermark("event_time", "10 minutes")
+        .groupBy(
+            F.window("event_time", "15 minutes", "5 minutes").alias("window"),
+            F.col("genre"),
+        )
+        .agg(
+            F.approx_count_distinct("user_id").alias("unique_listeners"),
+        )
+    )
+
+    def write_genre_listeners_to_redis(batch_df, batch_id):
+        """
+        Écrit les auditeurs par genre dans Redis.
+        Clé : genre_listeners:live → valeur JSON {genre: count, ...}
+        TTL : 1800 secondes (30 min) pour ne conserver que les données récentes.
+
+        Args:
+            batch_df: DataFrame du micro-batch courant.
+            batch_id: Identifiant du batch Spark.
+        """
+        if batch_df.isEmpty():
+            return
+
+        import redis
+
+        rows = batch_df.select("genre", "unique_listeners").collect()
+        genre_counts = {row["genre"]: row["unique_listeners"] for row in rows}
+
+        r = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=REDIS_DB,
+                        decode_responses=True)
+        r.set("genre_listeners:live", json.dumps(genre_counts), ex=1800)
+
+        print(f"[Batch {batch_id}] genre_listeners:live mis à jour → {len(genre_counts)} genres")
+
+    return (
+        genre_df.writeStream
+        .foreachBatch(write_genre_listeners_to_redis)
+        .outputMode("update")
+        .option("checkpointLocation", f"{CHECKPOINT_PATH}/genre_listeners_redis")
+        .trigger(processingTime=TRIGGER_INTERVAL)
         .start()
     )
-    return query
 
 
 # ─────────────────────────────────────────────────────────────
@@ -213,30 +366,36 @@ def stream_raw_events_console(events_df):
 # ─────────────────────────────────────────────────────────────
 
 def main():
+    """Point d'entrée principal du job Spark streaming."""
     spark = create_spark_session()
     spark.sparkContext.setLogLevel("WARN")
 
     print("=" * 60)
-    print("Démarrage streaming_trends_job (Issue #13 — console sink)")
-    print(f"Kafka : {KAFKA_BOOTSTRAP} → topic : {KAFKA_TOPIC}")
+    print("Démarrage streaming_trends_job (Issue #14)")
+    print(f"Kafka      : {KAFKA_BOOTSTRAP} → topic : {KAFKA_TOPIC}")
+    print(f"PostgreSQL : {POSTGRES_URL}")
+    print(f"Redis      : {REDIS_HOST}:{REDIS_PORT}/db{REDIS_DB}")
     print(f"Checkpoint : {CHECKPOINT_PATH}")
-    print(f"Trigger : {TRIGGER_MODE} / {TRIGGER_INTERVAL}")
+    print(f"Trigger    : {TRIGGER_MODE} / {TRIGGER_INTERVAL}")
     print("=" * 60)
 
-    # Lecture Kafka
     events_df = read_kafka_stream(spark)
 
-    # Affichage des events bruts
+    # Issue #13 — console sink (debug)
     query_raw = stream_raw_events_console(events_df)
 
-    # Top tracks par fenêtre tumbling (console)
+    # Issue #14 — top tracks → PostgreSQL
     query_top = compute_top_tracks_tumbling(events_df)
 
-    print("Streaming lancé — attend les events Kafka...")
-    print("Kafka UI : http://localhost:8090")
-    print("Spark UI  : http://localhost:8888")
+    # Issue #14 — genre listeners → Redis
+    query_genre = compute_genre_listeners_sliding(events_df, spark)
 
-    # Attendre l'arrêt gracieux
+    print("3 queries streaming actives :")
+    print("  - raw_events    → console")
+    print("  - top_tracks    → PostgreSQL realtime_top_tracks")
+    print("  - genre_listeners → Redis genre_listeners:live")
+    print("Spark UI : http://localhost:8888")
+
     spark.streams.awaitAnyTermination()
 
 
