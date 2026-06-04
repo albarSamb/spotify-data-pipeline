@@ -138,13 +138,14 @@ def read_kafka_stream(spark: SparkSession):
         F.col("offset"),
     )
 
-    # Normaliser le timestamp : supprimer le 'Z' final avant parsing
-    # car Spark 3.5 ne gère pas le suffixe 'Z' avec les microsecondes (6 décimales)
+    # Tronquer à la seconde (chars 1-19) pour éviter les problèmes de parsing
+    # des microsecondes (6 décimales) et du suffixe 'Z' en Java SimpleDateFormat.
+    # Ex : "2026-06-04T17:34:15.837038Z" → "2026-06-04T17:34:15"
     return json_df.select(
         "data.*",
         F.to_timestamp(
-            F.regexp_replace(F.col("data.timestamp"), "Z$", ""),
-            "yyyy-MM-dd'T'HH:mm:ss.SSSSSS",
+            F.substring(F.col("data.timestamp"), 1, 19),
+            "yyyy-MM-dd'T'HH:mm:ss",
         ).alias("event_time"),
         "kafka_timestamp",
         "partition",
