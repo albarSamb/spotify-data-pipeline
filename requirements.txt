@@ -30,7 +30,7 @@ scikit-learn==1.5.2
 numpy==2.1.0
 
 # ── Tests
-pytest==8.0.0
+pytest==9.0.3
 pytest-cov==4.1.0
 pytest-mock==3.12.0
 
