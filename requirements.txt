@@ -10,7 +10,7 @@ boto3==1.34.0          # accès MinIO (S3-compatible)
 
 # ── Transformations
 pandas==2.2.3
-pyarrow==18.0.0        # lecture/écriture Parquet
+pyarrow==23.0.1        # lecture/écriture Parquet
 
 # ── Base de données
 psycopg2-binary==2.9.12
