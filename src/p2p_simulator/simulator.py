@@ -146,13 +146,24 @@ class P2PSimulator:
 
     def _load_catalog(self) -> list:
         """
-        Charge les tracks depuis PostgreSQL.
-        Retourne SAMPLE_TRACKS si PostgreSQL est indisponible.
+        Charge les tracks depuis PostgreSQL en priorité.
+        Fallback 1 : fichiers JSON locaux data/labels/ (mêmes données que MinIO).
+        Fallback 2 : SAMPLE_TRACKS si aucune source n'est disponible.
+
+        Le fallback JSON évite les problèmes d'encodage libpq sur Windows
+        (messages d'erreur Latin-1 du locale français).
         """
         try:
             import psycopg2
-            conn = psycopg2.connect(POSTGRES_DSN)
-            cur  = conn.cursor()
+            conn = psycopg2.connect(
+                host="localhost",
+                port=5432,
+                dbname="spotify",
+                user="spotify",
+                password="spotify",
+                options="-c lc_messages=C",
+            )
+            cur = conn.cursor()
             cur.execute("SELECT id::text, title, duration_ms FROM tracks LIMIT 500")
             rows = cur.fetchall()
             cur.close()
@@ -160,10 +171,25 @@ class P2PSimulator:
             if rows:
                 logger.info("Catalogue chargé depuis PostgreSQL : %d tracks", len(rows))
                 return [{"id": r[0], "title": r[1], "duration_ms": r[2]} for r in rows]
+        except Exception:
+            logger.warning("PostgreSQL indisponible — tentative depuis les fichiers JSON locaux")
+
+        # Fallback : charger depuis data/labels/*.json (issue #3)
+        try:
+            import json
+            from pathlib import Path
+            tracks = []
+            labels_dir = Path(__file__).parent.parent.parent / "data" / "labels"
+            for json_file in labels_dir.glob("*.json"):
+                catalog = json.loads(json_file.read_text(encoding="utf-8"))
+                tracks.extend(catalog.get("tracks", []))
+            if tracks:
+                logger.info("Catalogue chargé depuis JSON locaux : %d tracks", len(tracks))
+                return [{"id": t["id"], "title": t["title"], "duration_ms": t["duration_ms"]}
+                        for t in tracks]
         except Exception as exc:
-            logger.warning(
-                "PostgreSQL indisponible (%s) — utilisation du catalogue de test", exc
-            )
+            logger.warning("Fichiers JSON indisponibles (%s)", exc)
+
         return SAMPLE_TRACKS
 
     def run(self):
