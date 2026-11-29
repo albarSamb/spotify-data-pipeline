@@ -20,7 +20,7 @@ redis==5.0.1
 
 # ── Kafka (Phase 2)
 confluent-kafka==2.6.0
-kafka-python==2.0.2    # alternative plus simple
+kafka-python==2.3.2    # alternative plus simple
 
 # ── Spark (Phase 2 — installer via pip ou utiliser le container)
 # pyspark==3.5.0
